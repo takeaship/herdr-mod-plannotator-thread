@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "Open Plannotator Inbox thread",
+      "command": "mod.open",
+      "args": { "name": "plannotator-thread" },
+      "words": "inbox"
+    }
+  ]
+}
