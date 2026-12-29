@@ -2,10 +2,12 @@
 import { View, div } from "gpui-kit";
 import { checking, closeOverlay, exec, focused, notify, props } from "herdr";
 
-// Prints the session of the agent in a terminal. Runs on the terminal's machine,
-// so that the mod needs nothing installed there but Python.
-const SESSION_OF_TERMINAL = String.raw`
+// Prints the Inbox thread of the agent session in a terminal. Runs on the terminal's
+// machine, so that the mod needs nothing installed there but Python. It reads the
+// Inbox's log, because `plannotator inbox agents` forgets ended and old sessions.
+const THREAD_OF_TERMINAL = String.raw`
 import contextlib, json, os, re, sys
+from datetime import datetime
 from pathlib import Path
 
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -54,7 +56,34 @@ procs = Path(os.environ.get("PROC_ROOT", "/proc")).glob("[0-9]*")
 found = [s for s in map(sessions_of, procs) if s is not None]
 if len(found) != 1 or len(found[0]) != 1:
     sys.exit("No single agent session in this terminal")
-print(*found[0])
+(session,) = found[0]
+
+latest = {}
+for log in Path(sys.argv[2]).glob("inbox/projects/*/messages.jsonl"):
+    with open(log) as lines:
+        for line in lines:
+            # The Inbox may be appending the last line.
+            if line.endswith("\n"):
+                entry = json.loads(line)
+                latest[entry["id"]] = entry["record"]
+
+
+def session_of(message):
+    """Return the session that wrote a message, or that a person's message goes to."""
+    if message["author"]["kind"] != "person":
+        return message["author"]["session"]
+    if message.get("to"):
+        return message["to"]["session"]
+    if message["reply_to"]:
+        return latest[message["reply_to"]]["author"].get("session")
+    return None
+
+
+own = [m for m in latest.values() if session_of(m) == session]
+if not own:
+    sys.exit("This session has no Inbox thread yet")
+newest = max(own, key=lambda m: datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")))
+print(newest["thread_id"])
 `;
 
 export default class PlannotatorThread extends View {
@@ -98,25 +127,19 @@ async function openThread() {
   // A stopped Inbox exits 1 and still prints its status.
   if (!status.stdout)
     throw new Error(status.stderr || "plannotator inbox status failed");
-  const { running, url, tailnet_url } = JSON.parse(status.stdout);
+  const { running, url, tailnet_url, data_dir } = JSON.parse(status.stdout);
   // `url` is a localhost address, which only works on the machine that serves it.
   const base = tailnet_url || (on ? null : url);
   if (!running || !base)
     throw new Error(`No running Inbox to open on ${where}`);
 
-  const session = await exec("python3", ["-c", SESSION_OF_TERMINAL, terminal], {
-    on,
-  });
-  if (session.code !== 0)
-    throw new Error(session.stderr || `Could not read terminals on ${where}`);
-  const agent = await exec(
-    "plannotator",
-    ["inbox", "agents", "show", session.stdout.trim(), "--json"],
+  const found = await exec(
+    "python3",
+    ["-c", THREAD_OF_TERMINAL, terminal, data_dir],
     { on },
   );
-  const thread =
-    agent.code === 0 ? JSON.parse(agent.stdout).agent.thread?.id : null;
-  if (!thread) throw new Error("This session has no Inbox thread yet");
+  if (found.code !== 0)
+    throw new Error(found.stderr || `Could not read terminals on ${where}`);
 
   // A browser started here would hold the output pipes open, and exec waits for them.
   // Linux can have an unrelated `open`, so try xdg-open first.
@@ -126,7 +149,7 @@ async function openThread() {
     "-c",
     script,
     "sh",
-    `${base}#thread=${thread}`,
+    `${base}#thread=${found.stdout.trim()}`,
   ]);
   if (opened.code !== 0) throw new Error("Could not open the browser");
 }
